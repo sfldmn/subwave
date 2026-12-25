@@ -25,6 +25,7 @@ export {
   generateLink,
   generateHourlyTime,
 } from './internal/prompts/scripts.js';
+export { pickTimePhrase } from './internal/prompts/context.js';
 export { generateBanter } from './internal/prompts/banter.js';
 export {
   generateProgrammePlan,

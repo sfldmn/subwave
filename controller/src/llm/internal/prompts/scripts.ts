@@ -607,11 +607,17 @@ const HOURLY_NO_WEATHER_RULE = 'For this hourly time check, do not mention weath
   + ' Do not infer them from persona instructions, the day, season, daypart, daylight or darkness, or recent speech/recap.'
   + ' This rule overrides persona and tone instructions for this segment; weather belongs only in the dedicated weather segment.';
 
-export async function generateHourlyTime({ recap = null, context = null, recentOpeners = null, persona = null, showWelcome = false }: any = {}) {
+// `spokenTime` is the wording the caller picked and will hold the reply to
+// (broadcast/time-check.ts); without it the clause picks one here.
+export async function generateHourlyTime({ recap = null, context = null, recentOpeners = null, persona = null, showWelcome = false, spokenTime = null }: any = {}) {
   // The one spoken writer handed the full date (broadcast/date-policy.ts).
   const ctxLines = buildContextLines(context, { contextFields: SCRIPT_CONTEXT_FIELDS, date: dateDetailFor('hourly-check') });
-  const timeClause = nextHourlyTimeClause(context?.clock);
-  ctxLines.push(`Task: a brief top-of-the-hour time check, in character. ${lengthPhrase('hourly', persona || undefined)}. ${timeClause}`);
+  const timeClause = nextHourlyTimeClause(spokenTime ? { spokenTime } : context?.clock);
+  // A check that airs well past :00 (a boundary wait, a manual press) must not
+  // call it the top of the hour beside the time it states.
+  const minute = Number(String(context?.clock?.hhmm ?? '').slice(3)) || 0;
+  const what = minute < 5 ? 'a brief top-of-the-hour time check' : 'a brief time check';
+  ctxLines.push(`Task: ${what}, in character. ${lengthPhrase('hourly', persona || undefined)}. ${timeClause}`);
   if (showWelcome && context?.activeShow?.name) {
     ctxLines.push(`The schedule is now in "${context.activeShow.name}". After the required time check, you may add one short, natural welcome to it. The complete line may be two short sentences. Do not introduce yourself by name, mention an outgoing presenter, or claim the show began at a particular time.`);
   }

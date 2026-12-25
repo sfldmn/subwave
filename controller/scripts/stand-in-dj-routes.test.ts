@@ -156,7 +156,10 @@ for (const type of ['hourly', 'station-id']) {
     reply = 'A real line from the desk.';
     const res = await post('/dj/segment', { type });
     assert.equal(res.status, 200);
-    assert.equal(res.body.spoken, 'A real line from the desk.');
+    // A time check left without its time is opened with it (time-check.ts).
+    const words = String(res.body.spoken);
+    if (type === 'hourly') assert.match(words, /^It's .+\. A real line from the desk\.$/);
+    else assert.equal(words, 'A real line from the desk.');
   });
 }
 

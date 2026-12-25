@@ -80,6 +80,7 @@ import { recordPlaybackFailure } from '../observability/playback-failures.js';
 import { djCallsAllowed, isStreamOffAir, presentListeners, programmePaused, setStreamOffAir } from './listeners.js';
 import { micYields, trackLineVoiceAllowed } from './voice-policy.js';
 import { speakClockAllowed, stationIdDaypartDrifted, stationIdDaypartStamp } from './clock-policy.js';
+import { retimeCheck, timePhraseHolds, type TimeCheckStamp } from './time-check.js';
 import { standInToken } from './stand-in-policy.js';
 import { foldLabels, scriptLeakVerdict } from '../util/script-leak-policy.js';
 import { writerSources } from '../util/script-leak-sources.js';
@@ -371,6 +372,10 @@ interface PendingVoice {
   /** Daypart the model was allowed to claim, or null. stationIdDaypartDrifted
    *  refuses a stale clip on this stamp. */
   daypart: string | null;
+  /** The time a time check states (time-check.ts). `busy` while it is being
+   *  re-voiced for a later boundary; `fixed` once that is not possible, when a
+   *  clip whose time has passed is dropped rather than held. */
+  timeCheck?: TimeCheckStamp & { busy?: boolean; fixed?: boolean };
   /** Whether the clips are lines of one multi-voice exchange, which decides the
    *  attribution they air under and the single webhook they owe. */
   exchange: boolean;
@@ -3681,8 +3686,8 @@ class Queue {
   async announce(
     text,
     kind = 'announcement',
-    { persona = null, meta = {}, pauseTalkEligible = false, sfx: selectedSfx = null, hostSpeech = null, noClockClaim = false, names = [], credits = [], clip = null, about = null }:
-      { persona?: Persona | null; meta?: TurnMeta; pauseTalkEligible?: boolean; sfx?: string | null; hostSpeech?: HostSpeechStamp | null; noClockClaim?: boolean; names?: readonly unknown[]; credits?: readonly unknown[]; clip?: string | null; about?: TrackRef | null } = {},
+    { persona = null, meta = {}, pauseTalkEligible = false, sfx: selectedSfx = null, hostSpeech = null, noClockClaim = false, names = [], credits = [], clip = null, about = null, timeCheck = null }:
+      { persona?: Persona | null; meta?: TurnMeta; pauseTalkEligible?: boolean; sfx?: string | null; hostSpeech?: HostSpeechStamp | null; noClockClaim?: boolean; names?: readonly unknown[]; credits?: readonly unknown[]; clip?: string | null; about?: TrackRef | null; timeCheck?: TimeCheckStamp | null } = {},
   ): Promise<AnnounceOutcome> {
     // Single-voice paths leak the label too — a styled POST /dj/say came back as
     // "Iris : Bonsoir…" with one persona and one voice (#1707).
@@ -3760,6 +3765,7 @@ class Queue {
           hostSpeech,
           noClockClaim,
           about,
+          timeCheck,
         });
         if (!accepted) settle(false);
         if (accepted && placement === 'pause-talk') void this.drainToLiquidsoap();
@@ -4275,7 +4281,9 @@ class Queue {
   // `noClockClaim` (a verbatim persona ident: operator words, no daypart was
   // offered) keeps null, and everything else gets the live one. `null` means
   // the clip made no clock claim the guard could refuse — that is what stationIdDaypartStamp returns
-  // with the station clock off, and it fails open on purpose.
+  // with the station clock off, and it fails open on purpose. A time check
+  // keeps null too: its own stamp is the stricter guard, and it was written for
+  // the forecast part of the day, not the live one.
   //
   // Replacing an unaired segment is still the rule for the ident path this
   // started as (a fresh ident supersedes a stale one). With
@@ -4300,6 +4308,7 @@ class Queue {
       notBefore = null,
       hostSpeech = null,
       about = null,
+      timeCheck = null,
     }: {
       exchange?: boolean;
       daypart?: string | null;
@@ -4310,6 +4319,7 @@ class Queue {
       notBefore?: number | null;
       hostSpeech?: HostSpeechStamp | null;
       about?: TrackRef | null;
+      timeCheck?: TimeCheckStamp | null;
     } = {},
   ): boolean {
     if (!clips.length) return false;
@@ -4345,7 +4355,7 @@ class Queue {
     this._pendingVoice = {
       kind,
       clips,
-      daypart: noClockClaim ? null : daypart ?? stationIdDaypartStamp(getClockContext().spokenDaypart, speakClockAllowed()),
+      daypart: noClockClaim || timeCheck ? null : daypart ?? stationIdDaypartStamp(getClockContext().spokenDaypart, speakClockAllowed()),
       exchange,
       t: Date.now(),
       pauseTalk,
@@ -4354,6 +4364,7 @@ class Queue {
       notBefore,
       hostSpeech,
       about,
+      ...(timeCheck ? { timeCheck: { ...timeCheck } } : {}),
     };
     if (kind === 'handoff' && notBefore != null) {
       this.armHandoffBoundaryFallback(this._pendingVoice);
@@ -4529,6 +4540,59 @@ class Queue {
     this.log('scheduler', `Pause-and-talk break disarmed for ${p.kind} — ${reason}; falling back to ducked boundary speech`);
   }
 
+  // When speech held for a boundary should air: the first upcoming seam whose
+  // track carries no line of its own (airPendingVoice holds at the others), on
+  // the running order's clock. Null when a length on the way is unknown. A
+  // vocal hold is not forecast, since it depends on the rendered clip.
+  nextTalkBoundaryAt(nowMs = Date.now()): number | null {
+    const at = (sec: number | null) => (sec == null ? null : nowMs + Math.max(0, sec) * 1000);
+    if (!this.upcoming.length) return at(this.remainingSecOnAir());
+    const rows = this.upcomingTiming();
+    let previous = this.current?.track ?? null;
+    for (const [i, item] of this.upcoming.entries()) {
+      const airsAt = at(rows[i].airsInSec);
+      if (airsAt == null) return null;
+      if (!boundaryCarriesTrackVoice(item, previous, {
+        voiceAllowed: trackLineVoiceAllowed(item), wavExists: path => existsSync(path), nowMs: airsAt,
+      })) return airsAt;
+      previous = item.track;
+    }
+    // Every queued track talks, so the first free seam is behind them all.
+    return at(this.runningOrder(this.upcoming, { endSec: this.remainingSecOnAir(), prev: this.current }).nextStartSec);
+  }
+
+  // Re-voice a waiting time check whose words will not be true at its next
+  // boundary: the forecast moved, or the last boundary was taken. Run every
+  // watcher tick, so it covers a skip, a queue edit and a hold alike, and costs
+  // a comparison when nothing moved. The old clip stays in the slot until the
+  // new one is rendered; airPendingVoice refuses it if its time has passed.
+  async retimePendingTimeCheck(): Promise<void> {
+    const p = this._pendingVoice;
+    const check = p?.timeCheck;
+    if (!p || !check || check.busy || check.fixed || p.pauseId) return;
+    const airsAt = this.nextTalkBoundaryAt() ?? Date.now();
+    if (timePhraseHolds(check.phrase, airsAt)) return;
+    const clip = p.clips[0];
+    const next = retimeCheck(clip.text, check, airsAt);
+    if (!next) {
+      check.fixed = true;
+      return;
+    }
+    check.busy = true;
+    try {
+      const wavPath = await this._speak(next.text, { kind: p.kind, persona: clip.persona });
+      if (this._pendingVoice !== p) return;
+      p.clips = [{ ...clip, text: next.text, wavPath }];
+      p.timeCheck = next.stamp;
+      this.log('scheduler', `Re-timed ${p.kind} for its boundary: "${check.phrase}" is now "${next.stamp.phrase}"`);
+    } catch (err) {
+      check.fixed = true;
+      this.log('error', `Re-timing ${p.kind} failed: ${(err as Error).message}`);
+    } finally {
+      check.busy = false;
+    }
+  }
+
   // Index in `upcoming` of the item Liquidsoap is reporting, or -1. subsonic_id
   // first (reliable), title+artist for items predating the id annotation.
   // Shared by onTrackStarted and airPendingVoice, which must look at the SAME
@@ -4620,6 +4684,17 @@ class Queue {
     const liveDaypart = getClockContext().spokenDaypart;
     if (stationIdDaypartDrifted(p.daypart, liveDaypart)) {
       this.dropPendingVoice(`daypart changed from "${p.daypart}" to "${liveDaypart}" before air`);
+      return;
+    }
+    // A time check whose words are not true now (a skip, a hold at the last
+    // boundary) never airs. It keeps its slot while it can be re-voiced for
+    // the next boundary (retimePendingTimeCheck), bounded by staleness above.
+    if (p.timeCheck && !timePhraseHolds(p.timeCheck.phrase, Date.now())) {
+      if (p.timeCheck.fixed) {
+        this.dropPendingVoice(`it says "${p.timeCheck.phrase}", which is no longer the time`);
+      } else {
+        this.log('scheduler', `Holding ${p.kind} — it says "${p.timeCheck.phrase}", which is not the time at this boundary`);
+      }
       return;
     }
     // A DJ is on the mic: the segment keeps its slot for the next boundary,
@@ -8232,6 +8307,7 @@ class Queue {
       // from here (cheap: senderBusy + an immediate hold-break otherwise).
       void this.maybePrepareQueuedBeatGrid().catch(() => {}); // Optional work stays off the handoff path.
       this.watcherStep('deadline pick', () => this.maybeDeadlinePick());
+      void this.retimePendingTimeCheck().catch(err => this.log('error', `Re-timing failed: ${(err as Error).message}`));
       void this.drainToLiquidsoap();
       // Auto-return (S19) rides this tick rather than a timer of its own: the
       // deadline moves with every press and every queue change, and 1.5s is

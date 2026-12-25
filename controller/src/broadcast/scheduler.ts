@@ -28,7 +28,7 @@ import { recencyWindowsForLibrary } from '../music/recency.js';
 import { resolveShowPlaylistPool, resolveExcludedPlaylistIds } from '../music/show-playlist.js';
 import { explicitGate, withoutExplicit } from '../music/explicit-policy.js';
 import { allowsMoodPlaylistDiscovery } from '../music/discovery-policy.js';
-import { getFullContext } from '../context.js';
+import { getClockContext, getDateContext, getFullContext } from '../context.js';
 import { queue } from './queue.js';
 import { createPoolBuilder } from './auto-pool.js';
 import { applyTrackFloor, capCueOutSec, trackLengthSeconds } from '../music/track-floor.js';
@@ -45,7 +45,9 @@ import { noteCoastReloaded, noteCoastWritten } from './off-coast-policy.js';
 import { autoPlaylistRefreshCron, createAutoPlaylistRefreshRunner } from './auto-playlist-maintenance.js';
 import { reloadAutoPlaylist } from './liquidsoap-control.js';
 import * as session from './session.js';
-import { withoutStandIns } from './stand-in-policy.js';
+import { standInToken, withoutStandIns } from './stand-in-policy.js';
+import { stripSpeakerLabel } from '../audio/speech-text.js';
+import { writerSources } from '../util/script-leak-sources.js';
 import * as djAgent from './dj-agent.js';
 import * as programme from './programme.js';
 import { cleanupOldVoices } from '../audio/tts.js';
@@ -53,9 +55,10 @@ import { cleanupPauseTalkSilence } from '../audio/wav-silence.js';
 import { warmHeavy } from '../audio/ttsHeavyClient.js';
 import { shouldFire } from './dj-gate.js';
 import { speakClockAllowed, stationIdDaypartStamp } from './clock-policy.js';
+import { daypartAt, retimeCheck, settleTimeCheck, timePhraseHolds, type TimeCheckStamp } from './time-check.js';
 import { createStationIdPicker } from './station-ident.js';
 import { VERBATIM_META } from './prompt-memory.js';
-import { scheduledTalkAir, talkOnlyBetweenTracks, withTalkAir } from './talk-air.js';
+import { currentTalkAir, scheduledTalkAir, talkOnlyBetweenTracks, withTalkAir } from './talk-air.js';
 import { mayReplacePendingTalk, type PendingTalk } from './queue/kinds.js';
 import { talkTickPlan, type TalkAir, type TalkKind, type TalkPlan } from './talk-scheduler.js';
 import { djCallsAllowed, trimHistory as trimListenerHistory } from './listeners.js';
@@ -776,9 +779,17 @@ async function refreshAutoPlaylistInner(canPublish: () => boolean): Promise<Refr
 
 // Gate-free runner — also called directly by the /dj/segment command route as
 // an operator override. The cron wrapper below adds the frequency gate.
+//
+// The time is the code's from end to end (time-check.ts): the clock is read for
+// when the line will AIR (the next free boundary when speech waits for one,
+// else now), the model is dictated that time, and its reply is made to say it.
 export async function runHourlyCheck({ showWelcome = false, automatic = false }: { showWelcome?: boolean; automatic?: boolean } = {}) {
   return withTrace({ kind: 'hourly' }, async () => {
-    const ctx = await prepareEpisodeContext(await getFullContext());
+    const full = await prepareEpisodeContext(await getFullContext());
+    const airAtMs = () => (currentTalkAir() === 'next-track' ? queue.nextTalkBoundaryAt() : null) ?? Date.now();
+    const at = airAtMs();
+    const ctx = { ...full, clock: getClockContext(new Date(at)), date: getDateContext(new Date(at)) };
+    const phrase = dj.pickTimePhrase(ctx.clock.spokenTimeOptions) ?? ctx.clock.spokenTime;
     // Guest rotation: on a show with co-hosts the ordinary time check may come
     // from a guest. A show welcome belongs to the incoming host: it establishes
     // that show's voice, rather than making a guest appear to take it over.
@@ -787,15 +798,38 @@ export async function runHourlyCheck({ showWelcome = false, automatic = false }:
       ? session.captureAutomaticHostSpeech(speaker)
       : { persona: speaker, hostSpeech: null };
     speaker = speechOwner.persona;
-    const script = await dj.generateHourlyTime({
+    const written = await dj.generateHourlyTime({
       recap: queue.getDjRecap(),
       context: ctx,
       recentOpeners: queue.getRecentOpeners(),
       persona: speaker,
       showWelcome,
+      spokenTime: phrase,
     });
+    let script = written;
+    let timeCheck: TimeCheckStamp = { phrase, daypart: daypartAt(at) };
+    if (/\benglish\b/i.test(settings.personaLanguages(speaker).primary)) {
+      // The label comes off first, since it is only known at the head of the
+      // line. A stand-in is left as it is: the writer failed, and announce()
+      // drops the line and says so.
+      const line = stripSpeakerLabel(written || '', speaker?.name ? [speaker.name] : []);
+      if (line.trim() && !standInToken(line)) script = settleTimeCheck(line, phrase);
+    }
+    // A slow model can outlast the moment it was given, before any voice is
+    // spent on it.
+    const due = airAtMs();
+    if (!timePhraseHolds(timeCheck.phrase, due)) {
+      const retimed = retimeCheck(script, timeCheck, due);
+      if (!retimed) {
+        queue.log('scheduler', `Dropped hourly-check — written for "${phrase}", which is no longer the time`);
+        return null;
+      }
+      script = retimed.text;
+      timeCheck = retimed.stamp;
+    }
     const outcome = await queue.announce(script, 'hourly-check', {
       persona: speaker, meta: { personaId: speaker?.id, personaName: speaker?.name }, hostSpeech: speechOwner.hostSpeech,
+      names: writerSources(written), timeCheck,
     });
     return outcome.accepted ? script : null;
   });
